@@ -49,5 +49,12 @@ public interface ProductService extends BaseService<ProductDto> {
     ProductDto updatePresentation(String productId, String presentationId,
                                   com.co.jarvis.entity.Presentation patch);
 
+    /**
+     * Asigna el código del proveedor a una presentación (identificada por barcode o id).
+     * Como hay un solo código por producto, se quita de las demás presentaciones del producto.
+     * Un código vacío elimina el código de la presentación.
+     */
+    ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode);
+
     ProductStockTraceDto getStockTrace(String productId);
 }

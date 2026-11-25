@@ -553,6 +553,34 @@ public class ProductServiceImpl implements ProductService {
         return enrichProductDto(product);
     }
 
+    @Override
+    public ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode) {
+        log.info("ProductServiceImpl -> updateSupplierCode: productId={}, presentation={}, code={}",
+                productId, presentationRef, supplierCode);
+
+        Product product = repository.findById(productId)
+                .orElseThrow(() -> new ResourceNotFoundException("Producto no encontrado: " + productId));
+        if (product.getPresentations() == null || product.getPresentations().isEmpty()) {
+            throw new ResourceNotFoundException("El producto no tiene presentaciones");
+        }
+
+        Presentation target = product.getPresentations().stream()
+                .filter(p -> Objects.equals(presentationRef, p.getBarcode()) || Objects.equals(presentationRef, p.getId()))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("Presentación no encontrada: " + presentationRef));
+
+        String code = supplierCode != null ? supplierCode.trim().toUpperCase() : null;
+        if (code != null && !code.isEmpty()) {
+            // Un solo código de proveedor por producto: se mueve a la presentación indicada
+            product.getPresentations().forEach(p -> p.setSupplierCode(null));
+        }
+        target.setSupplierCode(code);
+        normalizeAndValidateSupplierCodes(product);
+
+        product = repository.save(product);
+        return enrichProductDto(product);
+    }
+
     /**
      * Normaliza el código de proveedor de cada presentación (trim + mayúsculas, vacío = null)
      * y valida que no se repita dentro del producto ni en otro producto.

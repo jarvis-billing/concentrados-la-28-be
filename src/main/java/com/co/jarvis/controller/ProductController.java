@@ -115,6 +115,27 @@ public class ProductController extends GenericController<ProductDto, ProductServ
         }
     }
 
+    /**
+     * PATCH /api/product/{productId}/supplier-code
+     * Body: { "presentation": "barcode o id", "supplierCode": "ABC123" }
+     * Asigna (o quita, si viene vacío) el código del proveedor. Se usa desde el registro de compras.
+     */
+    @PatchMapping(value = "/{productId}/supplier-code", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<?> updateSupplierCode(@PathVariable String productId,
+                                                @RequestBody Map<String, String> body) {
+        String presentation = body.get("presentation");
+        if (presentation == null || presentation.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Debe indicar la presentación"));
+        }
+        try {
+            return ResponseEntity.ok(service.updateSupplierCode(productId, presentation, body.get("supplierCode")));
+        } catch (com.co.jarvis.util.exception.ResourceNotFoundException e) {
+            return ResponseEntity.status(404).body(Map.of("message", e.getMessage()));
+        } catch (com.co.jarvis.util.exception.DuplicateRecordException e) {
+            return ResponseEntity.status(409).body(Map.of("message", e.getMessage()));
+        }
+    }
+
     @GetMapping(value = "/validateOrGenerateBarcode", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Map<String, String>> validateOrGenerateBarcode(@RequestParam(required = false) String barcode) {
         logger.info("ProductController -> validateOrGenerateBarcode");
