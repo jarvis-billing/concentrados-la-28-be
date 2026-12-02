@@ -53,8 +53,11 @@ public interface ProductService extends BaseService<ProductDto> {
      * Asigna el código del proveedor a una presentación (identificada por barcode o id).
      * Como hay un solo código por producto, se quita de las demás presentaciones del producto.
      * Un código vacío elimina el código de la presentación.
+     * Con reassign = true, si el código ya está en otro producto se le quita para asignarlo a este;
+     * si viene previousOwnerCode, ese producto anterior queda con ese nuevo código (si no, queda sin código).
      */
-    ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode);
+    ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode,
+                                  boolean reassign, String previousOwnerCode);
 
     ProductStockTraceDto getStockTrace(String productId);
 }

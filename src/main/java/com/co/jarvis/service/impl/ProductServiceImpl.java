@@ -409,6 +409,12 @@ public class ProductServiceImpl implements ProductService {
             }
 
             Product product = mapper.mapToEntity(dto);
+            // El stock es informativo en el formulario: un producto nuevo inicia en 0
+            // y solo se mueve con compras, ventas y ajustes de inventario.
+            if (product.getStock() == null) {
+                product.setStock(new com.co.jarvis.entity.Stock());
+            }
+            product.getStock().setQuantity(BigDecimal.ZERO);
             ensurePresentationIds(product);
             normalizeAndValidateSupplierCodes(product);
             product = repository.save(product);
@@ -554,7 +560,8 @@ public class ProductServiceImpl implements ProductService {
     }
 
     @Override
-    public ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode) {
+    public ProductDto updateSupplierCode(String productId, String presentationRef, String supplierCode,
+                                         boolean reassign, String previousOwnerCode) {
         log.info("ProductServiceImpl -> updateSupplierCode: productId={}, presentation={}, code={}",
                 productId, presentationRef, supplierCode);
 
@@ -575,6 +582,60 @@ public class ProductServiceImpl implements ProductService {
             product.getPresentations().forEach(p -> p.setSupplierCode(null));
         }
         target.setSupplierCode(code);
+
+        if (reassign && code != null && !code.isEmpty()) {
+            // Validar primero el propio producto (sin tocar los demás)
+            long sameInProduct = product.getPresentations().stream()
+                    .filter(p -> code.equals(p.getSupplierCode())).count();
+            if (sameInProduct > 1) {
+                throw new DuplicateRecordException(format(
+                        "El código de proveedor %s está repetido en varias presentaciones del producto", code));
+            }
+            final String targetProductId = product.getId();
+            List<Product> previousOwners = repository.findByPresentationsSupplierCode(code).stream()
+                    .filter(other -> !Objects.equals(other.getId(), targetProductId))
+                    .toList();
+
+            // Código nuevo opcional para el producto que tenía el código (validar antes de escribir)
+            String newOwnerCode = previousOwnerCode != null ? previousOwnerCode.trim().toUpperCase() : "";
+            if (!newOwnerCode.isEmpty()) {
+                if (newOwnerCode.equals(code)) {
+                    throw new DuplicateRecordException(
+                            "El nuevo código del producto anterior debe ser diferente a " + code);
+                }
+                java.util.Set<String> allowedIds = new HashSet<>();
+                allowedIds.add(product.getId()); // p.ej. intercambio de códigos entre los dos productos
+                previousOwners.forEach(o -> allowedIds.add(o.getId()));
+                for (Product holder : repository.findByPresentationsSupplierCode(newOwnerCode)) {
+                    if (allowedIds.contains(holder.getId())) continue;
+                    throw new DuplicateRecordException(format(
+                            "El código de proveedor %s ya está asignado al producto: %s", newOwnerCode, holder.getDescription()));
+                }
+            }
+
+            // Quitar el código de los productos que lo tenían (o reemplazarlo por el nuevo código)
+            boolean newCodeUsed = false;
+            for (Product other : previousOwners) {
+                String replacement = !newOwnerCode.isEmpty() && !newCodeUsed ? newOwnerCode : null;
+                boolean[] replaced = {false};
+                other.getPresentations().forEach(p -> {
+                    String current = p.getSupplierCode() != null ? p.getSupplierCode().trim() : null;
+                    if (replacement != null && replacement.equalsIgnoreCase(current)) {
+                        p.setSupplierCode(null); // evitar duplicar el nuevo código dentro del mismo producto
+                    }
+                });
+                other.getPresentations().stream()
+                        .filter(p -> code.equalsIgnoreCase(p.getSupplierCode() != null ? p.getSupplierCode().trim() : null))
+                        .forEach(p -> {
+                            p.setSupplierCode(replacement != null && !replaced[0] ? replacement : null);
+                            replaced[0] = true;
+                        });
+                if (replacement != null) newCodeUsed = true;
+                repository.save(other);
+                log.info("Código de proveedor {} reasignado: se quitó del producto {} ({}); queda con código {}",
+                        code, other.getDescription(), other.getId(), replacement);
+            }
+        }
         normalizeAndValidateSupplierCodes(product);
 
         product = repository.save(product);
