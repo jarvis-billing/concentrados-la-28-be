@@ -980,6 +980,105 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
             .orElse(null);
     }
 
+    private static LocalDate toLocalDate(Object value) {
+        if (value == null) return null;
+        if (value instanceof LocalDate ld) return ld;
+        if (value instanceof java.util.Date d) return d.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        if (value instanceof String s && !s.isBlank()) {
+            try { return LocalDate.parse(s.length() > 10 ? s.substring(0, 10) : s); } catch (Exception ignored) { }
+        }
+        return null;
+    }
+
+    /** Costo por unidad de un ítem: {costo, IVA/u, flete/u, total/u}. Misma regla que getLastCost. */
+    private BigDecimal[] unitCostBreakdown(PurchaseInvoice invoice, PurchaseInvoiceItem item) {
+        BigDecimal unitCost = item.getUnitCost() != null ? item.getUnitCost() : BigDecimal.ZERO;
+        BigDecimal qty = item.getQuantity();
+        boolean hasQty = qty != null && qty.compareTo(BigDecimal.ZERO) > 0;
+        BigDecimal vatPerUnit = item.getVatAmount() != null && hasQty
+                ? item.getVatAmount().divide(qty, 2, RoundingMode.HALF_UP)
+                : unitCost.multiply(item.getVatRate() != null ? item.getVatRate() : BigDecimal.ZERO)
+                          .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
+        BigDecimal freightPerUnit = item.getFreightAmount() != null && hasQty
+                ? item.getFreightAmount().divide(qty, 2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
+        if (freightPerUnit.compareTo(BigDecimal.ZERO) == 0
+                && Boolean.TRUE.equals(item.getApplyFreight())
+                && invoice.getFreightRate() != null
+                && invoice.getFreightRate().compareTo(BigDecimal.ZERO) > 0) {
+            freightPerUnit = invoice.getFreightRate();
+        }
+        BigDecimal total = unitCost.compareTo(BigDecimal.ZERO) > 0
+                ? unitCost.add(vatPerUnit).add(freightPerUnit)
+                : (item.getUnitTotalCost() != null ? item.getUnitTotalCost() : BigDecimal.ZERO);
+        return new BigDecimal[]{unitCost, vatPerUnit, freightPerUnit, total};
+    }
+
+    /** true si la factura "other" se registró antes que "current" (fecha de factura y, si empatan, fecha de creación) */
+    private static boolean isBefore(PurchaseInvoice other, PurchaseInvoice current) {
+        LocalDate od = other.getInvoiceDate(), cd = current.getInvoiceDate();
+        if (od != null && cd != null && !od.isEqual(cd)) return od.isBefore(cd);
+        OffsetDateTime oc = other.getCreatedAt(), cc = current.getCreatedAt();
+        if (oc != null && cc != null) return oc.isBefore(cc);
+        return od != null && cd != null && od.isBefore(cd);
+    }
+
+    @Override
+    public List<com.co.jarvis.dto.PreviousCostItem> getPreviousCosts(String invoiceId) {
+        log.info("PurchaseInvoiceServiceImpl -> getPreviousCosts: invoiceId={}", invoiceId);
+        PurchaseInvoice current = purchaseInvoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new ResourceNotFoundException(MessageConstants.RESOURCE_NOT_FOUND));
+        List<PurchaseInvoiceItem> items = current.getItems() != null ? current.getItems() : List.of();
+        List<String> barcodes = items.stream()
+                .map(PurchaseInvoiceItem::getPresentationBarcode)
+                .filter(Objects::nonNull).distinct().toList();
+        if (barcodes.isEmpty()) return List.of();
+
+        Query query = new Query(Criteria.where("items.presentationBarcode").in(barcodes).and("id").ne(invoiceId))
+                .with(Sort.by(Sort.Direction.DESC, "invoiceDate", "createdAt"));
+        List<PurchaseInvoice> others = mongoTemplate.find(query, PurchaseInvoice.class);
+
+        // Compra anterior por barcode: la más reciente de las registradas antes de esta factura
+        Map<String, Object[]> previousByBarcode = new HashMap<>();
+        for (PurchaseInvoice other : others) {
+            if (other.getStatus() == EPurchaseInvoiceStatus.CANCELLED || !isBefore(other, current)) continue;
+            if (other.getItems() == null) continue;
+            for (PurchaseInvoiceItem it : other.getItems()) {
+                String bc = it.getPresentationBarcode();
+                if (bc == null || previousByBarcode.containsKey(bc) || !barcodes.contains(bc)) continue;
+                BigDecimal[] cost = unitCostBreakdown(other, it);
+                if (cost[3].compareTo(BigDecimal.ZERO) <= 0) continue; // sin costo registrado
+                previousByBarcode.put(bc, new Object[]{other, it, cost});
+            }
+        }
+
+        List<com.co.jarvis.dto.PreviousCostItem> result = new ArrayList<>();
+        java.util.Set<String> done = new java.util.HashSet<>();
+        for (PurchaseInvoiceItem item : items) {
+            String bc = item.getPresentationBarcode();
+            if (bc == null || !done.add(bc)) continue;
+            double currentTotal = unitCostBreakdown(current, item)[3].doubleValue();
+            Object[] prev = previousByBarcode.get(bc);
+            if (prev == null) {
+                result.add(new com.co.jarvis.dto.PreviousCostItem(bc, currentTotal,
+                        null, null, null, null, null, null, null, null, null, null));
+                continue;
+            }
+            PurchaseInvoice pInv = (PurchaseInvoice) prev[0];
+            PurchaseInvoiceItem pItem = (PurchaseInvoiceItem) prev[1];
+            BigDecimal[] c = (BigDecimal[]) prev[2];
+            result.add(new com.co.jarvis.dto.PreviousCostItem(
+                    bc, currentTotal,
+                    c[0].doubleValue(), c[1].doubleValue(), c[2].doubleValue(), c[3].doubleValue(),
+                    pItem.getQuantity() != null ? pItem.getQuantity().doubleValue() : null,
+                    pInv.getId(), pInv.getInvoiceNumber(),
+                    pInv.getInvoiceDate() != null ? pInv.getInvoiceDate().toString() : null,
+                    pInv.getSupplier() != null ? pInv.getSupplier().getId() : null,
+                    pInv.getSupplier() != null ? pInv.getSupplier().getName() : null));
+        }
+        return result;
+    }
+
     @Override
     public List<BulkLastCostItem> bulkGetLastCost(List<String> barcodes) {
         log.info("PurchaseInvoiceServiceImpl -> bulkGetLastCost: {} barcodes", barcodes.size());
@@ -1005,8 +1104,9 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
         ));
 
         // $sort: ordenar por fecha de factura descendente
+        // Nombres reales de los campos en Mongo (@Field): la agregación sin tipo no los traduce
         operations.add(Aggregation.sort(
-            Sort.by(Sort.Direction.DESC, "invoiceDate", "createdAt")
+            Sort.by(Sort.Direction.DESC, "invoice_date", "created_at")
         ));
 
         // $group: agrupar por barcode, tomar el primero (más reciente)
@@ -1019,9 +1119,9 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
             .first("items.quantity").as("quantity")
             .first("items.freightAmount").as("freightAmount")
             .first("items.unitTotalCost").as("unitTotalCost")
-            .first("id").as("invoiceId")
-            .first("invoiceNumber").as("invoiceNumber")
-            .first("invoiceDate").as("invoiceDate")
+            .first("_id").as("invoiceId")
+            .first("invoice_number").as("invoiceNumber")
+            .first("invoice_date").as("invoiceDate")
             .first("supplier.id").as("supplierId")
             .first("supplier.name").as("supplierName")
         );
@@ -1059,7 +1159,7 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
                     unitTotalCost = base.add(vatPerUnit).add(freightPerUnit);
                 }
 
-                LocalDate invoiceDate = (LocalDate) map.get("invoiceDate");
+                LocalDate invoiceDate = toLocalDate(map.get("invoiceDate"));
                 String invoiceDateStr = invoiceDate != null ? invoiceDate.toString() : null;
 
                 resultMap.put(barcode, new BulkLastCostItem(
@@ -1071,7 +1171,7 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
                     vatPerUnit.doubleValue(),
                     freightPerUnit.doubleValue(),
                     unitTotalCost != null ? unitTotalCost.doubleValue() : 0,
-                    (String) map.get("invoiceId"),
+                    map.get("invoiceId") != null ? map.get("invoiceId").toString() : null,
                     (String) map.get("invoiceNumber"),
                     invoiceDateStr,
                     (String) map.get("supplierId"),

@@ -61,4 +61,10 @@ public interface PurchaseInvoiceService {
      * @return Lista de BulkLastCostItem (solo para barcodes encontrados)
      */
     List<BulkLastCostItem> bulkGetLastCost(List<String> barcodes);
+
+    /**
+     * Para cada ítem de la factura, la compra anterior de la misma presentación
+     * (registrada antes de esta factura), con proveedor, fecha y costos.
+     */
+    List<com.co.jarvis.dto.PreviousCostItem> getPreviousCosts(String invoiceId);
 }

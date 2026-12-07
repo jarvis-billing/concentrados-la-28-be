@@ -241,6 +241,16 @@ public class PurchaseInvoiceController {
         return ResponseEntity.ok(purchasePaymentService.getLinkedPayments(id));
     }
 
+    /**
+     * GET /api/purchases/invoices/{id}/previous-costs
+     * Compara cada ítem de la factura con la compra anterior de esa presentación.
+     */
+    @GetMapping("/{id}/previous-costs")
+    public ResponseEntity<List<com.co.jarvis.dto.PreviousCostItem>> getPreviousCosts(@PathVariable String id) {
+        logger.info("PurchaseInvoiceController -> getPreviousCosts: invoiceId={}", id);
+        return ResponseEntity.ok(service.getPreviousCosts(id));
+    }
+
     @PostMapping("/last-cost/bulk")
     public ResponseEntity<List<BulkLastCostItem>> bulkLastCost(
             @Valid @RequestBody BulkLastCostRequest request) {
