@@ -49,6 +49,8 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.co.jarvis.entity.Supplier;
+import com.co.jarvis.entity.SupplierRef;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
@@ -296,6 +298,7 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
             // Los pagos vinculados no se editan desde aquí: conservarlos y recalcular el estado
             updatedInvoice.setLinkedPayments(originalInvoice.getLinkedPayments());
             updatedInvoice.setLegacyPaidAmount(originalInvoice.getLegacyPaidAmount());
+            updatedInvoice.setCorrections(originalInvoice.getCorrections());
             purchasePaymentService.refreshPaymentStatus(updatedInvoice);
 
             // Guardar factura actualizada
@@ -1021,6 +1024,191 @@ public class PurchaseInvoiceServiceImpl implements PurchaseInvoiceService {
         OffsetDateTime oc = other.getCreatedAt(), cc = current.getCreatedAt();
         if (oc != null && cc != null) return oc.isBefore(cc);
         return od != null && cd != null && od.isBefore(cd);
+    }
+
+    // ── Corrección de factura (datos que no afectan inventario) ─────────────
+
+    @Override
+    public PurchaseInvoiceDto correctInvoice(String id, com.co.jarvis.dto.PurchaseInvoiceCorrectionRequest req,
+                                             String userId, String userName) {
+        log.info("PurchaseInvoiceServiceImpl -> correctInvoice: {}", id);
+        PurchaseInvoice invoice = purchaseInvoiceRepository.findById(id)
+            .orElseThrow(() -> new ResourceNotFoundException("Factura no encontrada"));
+
+        if (invoice.getStatus() == EPurchaseInvoiceStatus.CANCELLED) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "No se puede corregir una factura anulada");
+        }
+        if (req == null || req.getReason() == null || req.getReason().trim().length() < 5) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Debe indicar el motivo de la corrección (mínimo 5 caracteres)");
+        }
+
+        List<com.co.jarvis.entity.PurchaseInvoiceCorrection.Change> changes = new ArrayList<>();
+        List<PurchaseInvoiceItem> items = invoice.getItems() != null ? invoice.getItems() : new ArrayList<>();
+
+        // ── 1. Validar todo antes de modificar (no hay transacciones) ──
+        String newNumber = req.getInvoiceNumber() != null ? req.getInvoiceNumber().trim() : null;
+        if (newNumber != null && newNumber.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El número de factura no puede quedar vacío");
+        }
+        if (req.getFreightRate() != null && req.getFreightRate().compareTo(BigDecimal.ZERO) < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El flete por unidad no puede ser negativo");
+        }
+
+        Supplier newSupplier = null;
+        String currentSupplierId = invoice.getSupplier() != null ? invoice.getSupplier().getId() : null;
+        if (req.getSupplierId() != null && !req.getSupplierId().equals(currentSupplierId)) {
+            boolean hasPayments = (invoice.getLinkedPayments() != null && !invoice.getLinkedPayments().isEmpty())
+                || (invoice.getLegacyPaidAmount() != null && invoice.getLegacyPaidAmount().compareTo(BigDecimal.ZERO) > 0);
+            if (hasPayments) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "No se puede cambiar el proveedor: la factura tiene pagos vinculados. Desvincule los pagos primero.");
+            }
+            newSupplier = mongoTemplate.findById(req.getSupplierId(), Supplier.class);
+            if (newSupplier == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Proveedor no encontrado");
+            }
+        }
+
+        if (req.getItems() != null) {
+            for (var ic : req.getItems()) {
+                if (ic.getIndex() == null || ic.getIndex() < 0 || ic.getIndex() >= items.size()) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ítem inválido en la corrección");
+                }
+                PurchaseInvoiceItem it = items.get(ic.getIndex());
+                if (ic.getPresentationBarcode() != null && !ic.getPresentationBarcode().equals(it.getPresentationBarcode())) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "La factura cambió mientras se editaba. Recargue e intente de nuevo.");
+                }
+                if (ic.getUnitCost() != null && ic.getUnitCost().compareTo(BigDecimal.ZERO) < 0) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El costo unitario no puede ser negativo: " + it.getDescription());
+                }
+                if (ic.getVatRate() != null && (ic.getVatRate().compareTo(BigDecimal.ZERO) < 0
+                        || ic.getVatRate().compareTo(BigDecimal.valueOf(100)) > 0)) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El % IVA debe estar entre 0 y 100: " + it.getDescription());
+                }
+            }
+        }
+
+        // ── 2. Aplicar cambios del encabezado ──
+        if (newNumber != null && !newNumber.equals(invoice.getInvoiceNumber())) {
+            changes.add(change("invoiceNumber", null, null, invoice.getInvoiceNumber(), newNumber));
+            invoice.setInvoiceNumber(newNumber);
+        }
+        if (req.getInvoiceDate() != null && !req.getInvoiceDate().equals(invoice.getInvoiceDate())) {
+            changes.add(change("invoiceDate", null, null, String.valueOf(invoice.getInvoiceDate()), req.getInvoiceDate().toString()));
+            invoice.setInvoiceDate(req.getInvoiceDate());
+        }
+        if (newSupplier != null) {
+            String oldName = invoice.getSupplier() != null ? invoice.getSupplier().getName() : null;
+            changes.add(change("supplier", null, null, oldName, newSupplier.getName()));
+            invoice.setSupplier(SupplierRef.builder().id(newSupplier.getId()).name(newSupplier.getName()).build());
+        }
+        if (req.getPaymentType() != null && req.getPaymentType() != invoice.getPaymentType()) {
+            changes.add(change("paymentType", null, null, String.valueOf(invoice.getPaymentType()), req.getPaymentType().name()));
+            invoice.setPaymentType(req.getPaymentType());
+        }
+        if (req.getFreightRate() != null && !sameAmount(req.getFreightRate(), invoice.getFreightRate())) {
+            changes.add(change("freightRate", null, null, plain(invoice.getFreightRate()), plain(req.getFreightRate())));
+            invoice.setFreightRate(req.getFreightRate());
+        }
+
+        // ── 3. Aplicar cambios por ítem ──
+        List<PurchaseInvoiceItem> unitCostChanged = new ArrayList<>();
+        if (req.getItems() != null) {
+            for (var ic : req.getItems()) {
+                PurchaseInvoiceItem it = items.get(ic.getIndex());
+                if (ic.getUnitCost() != null && !sameAmount(ic.getUnitCost(), it.getUnitCost())) {
+                    changes.add(change("unitCost", ic.getIndex(), it.getDescription(), plain(it.getUnitCost()), plain(ic.getUnitCost())));
+                    it.setUnitCost(ic.getUnitCost());
+                    unitCostChanged.add(it);
+                }
+                if (ic.getVatRate() != null && !sameAmount(ic.getVatRate(), it.getVatRate())) {
+                    changes.add(change("vatRate", ic.getIndex(), it.getDescription(), plain(it.getVatRate()), plain(ic.getVatRate())));
+                    it.setVatRate(ic.getVatRate());
+                }
+                if (ic.getApplyFreight() != null && !ic.getApplyFreight().equals(Boolean.TRUE.equals(it.getApplyFreight()))) {
+                    changes.add(change("applyFreight", ic.getIndex(), it.getDescription(),
+                        String.valueOf(Boolean.TRUE.equals(it.getApplyFreight())), String.valueOf(ic.getApplyFreight())));
+                    it.setApplyFreight(ic.getApplyFreight());
+                }
+            }
+        }
+
+        if (changes.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "No hay cambios para guardar");
+        }
+
+        // ── 4. Recalcular costos, totales y estado de pago ──
+        BigDecimal previousTotal = invoice.getTotalAmount();
+        String previousStatus = invoice.getPaymentStatus();
+        for (PurchaseInvoiceItem it : items) {
+            if (it.getUnitCost() != null && it.getQuantity() != null) {
+                it.setTotalCost(it.getUnitCost().multiply(it.getQuantity()).setScale(2, RoundingMode.HALF_UP));
+            }
+        }
+        calculateItemCosts(invoice);
+        recalculateInvoiceTotals(invoice);
+        purchasePaymentService.refreshPaymentStatus(invoice);
+        invoice.setUpdatedAt(OffsetDateTime.now());
+
+        if (invoice.getCorrections() == null) invoice.setCorrections(new ArrayList<>());
+        invoice.getCorrections().add(com.co.jarvis.entity.PurchaseInvoiceCorrection.builder()
+            .timestamp(OffsetDateTime.now())
+            .userId(userId)
+            .userName(userName)
+            .reason(req.getReason().trim())
+            .previousTotal(previousTotal)
+            .newTotal(invoice.getTotalAmount())
+            .previousPaymentStatus(previousStatus)
+            .newPaymentStatus(invoice.getPaymentStatus())
+            .changes(changes)
+            .build());
+
+        invoice = purchaseInvoiceRepository.save(invoice);
+
+        // ── 5. Costo de la presentación en el producto: solo si esta factura es su compra más reciente ──
+        for (PurchaseInvoiceItem it : unitCostChanged) {
+            try {
+                if (isLatestPurchaseOf(invoice, it.getPresentationBarcode())) {
+                    Product product = findProductByItem(it);
+                    if (product != null && product.updatePresentationCost(it.getPresentationBarcode(), it.getUnitCost())) {
+                        productRepository.save(product);
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("correctInvoice -> no se pudo actualizar costo de presentación {}: {}", it.getPresentationBarcode(), e.getMessage());
+            }
+        }
+
+        log.info("PurchaseInvoiceServiceImpl -> correctInvoice -> {} cambios en factura {} por {}", changes.size(), id, userName);
+        return mapper.mapToDto(invoice);
+    }
+
+    /** true si la compra más reciente (no anulada) de la presentación es esta factura */
+    private boolean isLatestPurchaseOf(PurchaseInvoice invoice, String barcode) {
+        if (barcode == null) return false;
+        Sort sort = Sort.by(Sort.Direction.DESC, "invoiceDate", "createdAt");
+        for (PurchaseInvoice other : purchaseInvoiceRepository.findByItemPresentationBarcodeWithCost(barcode, sort)) {
+            if (other.getStatus() == EPurchaseInvoiceStatus.CANCELLED) continue;
+            return invoice.getId().equals(other.getId());
+        }
+        return false;
+    }
+
+    private static com.co.jarvis.entity.PurchaseInvoiceCorrection.Change change(
+            String field, Integer idx, String desc, String oldV, String newV) {
+        return com.co.jarvis.entity.PurchaseInvoiceCorrection.Change.builder()
+            .field(field).itemIndex(idx).itemDescription(desc).oldValue(oldV).newValue(newV).build();
+    }
+
+    private static boolean sameAmount(BigDecimal a, BigDecimal b) {
+        BigDecimal x = a != null ? a : BigDecimal.ZERO;
+        BigDecimal y = b != null ? b : BigDecimal.ZERO;
+        return x.compareTo(y) == 0;
+    }
+
+    private static String plain(BigDecimal v) {
+        return v != null ? v.stripTrailingZeros().toPlainString() : "0";
     }
 
     @Override

@@ -88,4 +88,9 @@ public class PurchaseInvoice {
     @Field("linked_payments")
     @Builder.Default
     private List<LinkedPayment> linkedPayments = new ArrayList<>();
+
+    /** Historial de correcciones (datos que no afectan inventario) */
+    @Field("corrections")
+    @Builder.Default
+    private List<PurchaseInvoiceCorrection> corrections = new ArrayList<>();
 }

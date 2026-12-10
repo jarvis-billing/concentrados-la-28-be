@@ -85,6 +85,8 @@ public class SecurityConfig {
                             .requestMatchers(HttpMethod.PATCH, "/api/preventas/*/cancel").hasAnyRole("ADMIN", "FACTURADOR")
                             .requestMatchers(HttpMethod.PATCH, "/api/preventas/*/billed").hasAnyRole("ADMIN", "FACTURADOR")
                             .requestMatchers(HttpMethod.PATCH, "/api/preventas/**").hasAnyRole("ADMIN", "FACTURADOR")
+                            // Corrección de facturas de compra — solo ADMIN
+                            .requestMatchers(HttpMethod.PATCH, "/api/purchases/invoices/*/corrections").hasRole("ADMIN")
                             // Conteo físico — todos los roles autenticados
                             .requestMatchers("/api/inventory/count/**").authenticated()
                             // Permisos de funcionalidades: check e is-enabled son accesibles por cualquier usuario autenticado; CRUD solo ADMIN

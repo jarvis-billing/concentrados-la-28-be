@@ -67,4 +67,11 @@ public interface PurchaseInvoiceService {
      * (registrada antes de esta factura), con proveedor, fecha y costos.
      */
     List<com.co.jarvis.dto.PreviousCostItem> getPreviousCosts(String invoiceId);
+
+    /**
+     * Corrige datos de la factura que no afectan inventario (encabezado, flete, costo, IVA).
+     * Recalcula totales y estado de pago, y deja registro en el historial de correcciones.
+     */
+    PurchaseInvoiceDto correctInvoice(String id, com.co.jarvis.dto.PurchaseInvoiceCorrectionRequest request,
+                                      String userId, String userName);
 }

@@ -38,6 +38,7 @@ public class PurchaseInvoiceDto implements Serializable {
     private String paymentStatus;
     private BigDecimal totalPaid;
     private List<LinkedPayment> linkedPayments;
+    private List<com.co.jarvis.entity.PurchaseInvoiceCorrection> corrections;
 
     /**
      * Solo entrada (al crear): pago nuevo que se registra junto con la factura.

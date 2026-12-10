@@ -251,6 +251,26 @@ public class PurchaseInvoiceController {
         return ResponseEntity.ok(service.getPreviousCosts(id));
     }
 
+    /**
+     * PATCH /api/purchases/invoices/{id}/corrections  (solo ADMIN)
+     * Corrige datos que no afectan inventario: número, fecha, proveedor, tipo de pago,
+     * flete por unidad y, por ítem, costo unitario, % IVA y si aplica flete.
+     */
+    @PatchMapping(value = "/{id}/corrections", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<PurchaseInvoiceDto> correctInvoice(
+            @PathVariable String id,
+            @RequestBody com.co.jarvis.dto.PurchaseInvoiceCorrectionRequest request) {
+        logger.info("PurchaseInvoiceController -> correctInvoice: {}", id);
+        String userId = null, userName = null;
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof com.co.jarvis.dto.UserDto u) {
+            userId = u.getNumberIdentity() != null ? u.getNumberIdentity() : u.getId();
+            userName = u.getFullName() != null ? u.getFullName()
+                : ((u.getName() != null ? u.getName() : "") + " " + (u.getSurname() != null ? u.getSurname() : "")).trim();
+        }
+        return ResponseEntity.ok(service.correctInvoice(id, request, userId, userName));
+    }
+
     @PostMapping("/last-cost/bulk")
     public ResponseEntity<List<BulkLastCostItem>> bulkLastCost(
             @Valid @RequestBody BulkLastCostRequest request) {
